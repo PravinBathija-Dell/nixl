@@ -161,6 +161,7 @@ PYBIND11_MODULE(_bindings, m) {
         .value("VRAM_SEG", VRAM_SEG)
         .value("BLK_SEG", BLK_SEG)
         .value("OBJ_SEG", OBJ_SEG)
+        .value("HUGE_SEG", HUGE_SEG)
         .value("FILE_SEG", FILE_SEG)
         .export_values();
 

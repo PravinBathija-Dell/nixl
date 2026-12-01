@@ -270,6 +270,7 @@ class nixl_agent:
             "FILE": nixlBind.FILE_SEG,
             "BLOCK": nixlBind.BLK_SEG,
             "OBJ": nixlBind.OBJ_SEG,
+            "HUGE": nixlBind.HUGE_SEG,
             "cpu": nixlBind.DRAM_SEG,  # deprecated
             "cuda": nixlBind.VRAM_SEG,  # deprecated
         }

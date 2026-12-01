@@ -43,6 +43,8 @@ namespace libblkio {
         static constexpr uint64_t dev_id = 1;
 
         std::string device_path_;
+        std::string api_type_;
+        nixl_mem_t local_mem_type_ = DRAM_SEG;
         nixlAgent *agent_ = nullptr;
         nixlBackendH *backend_ = nullptr;
         void *write_buf_ = nullptr;
@@ -50,6 +52,11 @@ namespace libblkio {
         nixl_reg_dlist_t *write_dlist_ = nullptr;
         nixl_reg_dlist_t *read_dlist_ = nullptr;
         nixl_reg_dlist_t *blk_dlist_ = nullptr;
+
+        bool
+        isVhostBackend() const {
+            return api_type_ == "VHOST_USER" || api_type_ == "VHOST_VDPA";
+        }
 
         void
         SetUp() override {
@@ -59,13 +66,19 @@ namespace libblkio {
             }
             device_path_ = dev;
 
+            const char *api = std::getenv("NIXL_LIBBLKIO_API_TYPE");
+            api_type_ = (api && *api != '\0') ? api : "IO_URING";
+            local_mem_type_ = isVhostBackend() ? HUGE_SEG : DRAM_SEG;
+
             agent_ = new nixlAgent("libblkio_integration_test_agent", nixlAgentConfig(true));
 
             nixl_b_params_t params;
-            params["api_type"] = "IO_URING";
+            params["api_type"] = api_type_;
             params["device_list"] = "1:B:" + device_path_;
-            params["direct_io"] = "0";
             params["io_polling"] = "0";
+            if (!isVhostBackend()) {
+                params["direct_io"] = "0";
+            }
 
             nixl_status_t status = agent_->createBackend("LIBBLKIO", params, backend_);
             if (status != NIXL_SUCCESS) {
@@ -77,8 +90,8 @@ namespace libblkio {
             ASSERT_EQ(posix_memalign(&write_buf_, page_size, transfer_size), 0);
             ASSERT_EQ(posix_memalign(&read_buf_, page_size, transfer_size), 0);
 
-            write_dlist_ = new nixl_reg_dlist_t(DRAM_SEG);
-            read_dlist_ = new nixl_reg_dlist_t(DRAM_SEG);
+            write_dlist_ = new nixl_reg_dlist_t(local_mem_type_);
+            read_dlist_ = new nixl_reg_dlist_t(local_mem_type_);
             blk_dlist_ = new nixl_reg_dlist_t(BLK_SEG);
 
             nixlBlobDesc wd;
@@ -102,9 +115,12 @@ namespace libblkio {
             bd.metaInfo = device_path_;
             blk_dlist_->addDesc(bd);
 
+            // BLK_SEG must be registered first so that the blkio device handle
+            // exists when HUGE_SEG registration needs to allocate hugepage
+            // memory through it.
+            ASSERT_EQ(agent_->registerMem(*blk_dlist_), NIXL_SUCCESS);
             ASSERT_EQ(agent_->registerMem(*write_dlist_), NIXL_SUCCESS);
             ASSERT_EQ(agent_->registerMem(*read_dlist_), NIXL_SUCCESS);
-            ASSERT_EQ(agent_->registerMem(*blk_dlist_), NIXL_SUCCESS);
         }
 
         void
@@ -142,7 +158,7 @@ namespace libblkio {
         fillPattern(write_buf_, transfer_size, 0xAB);
         memset(read_buf_, 0, transfer_size);
 
-        nixl_xfer_dlist_t write_xfer(DRAM_SEG);
+        nixl_xfer_dlist_t write_xfer(local_mem_type_);
         nixlBasicDesc wd;
         wd.addr = reinterpret_cast<uintptr_t>(write_buf_);
         wd.len = transfer_size;
@@ -183,7 +199,7 @@ namespace libblkio {
         agent_->releaseXferReq(req);
 
         req = nullptr;
-        nixl_xfer_dlist_t read_xfer(DRAM_SEG);
+        nixl_xfer_dlist_t read_xfer(local_mem_type_);
         nixlBasicDesc rdd;
         rdd.addr = reinterpret_cast<uintptr_t>(read_buf_);
         rdd.len = transfer_size;
@@ -219,7 +235,7 @@ namespace libblkio {
         fillPattern(write_buf_, transfer_size, pattern1);
         memset(read_buf_, 0, transfer_size);
 
-        nixl_xfer_dlist_t write_xfer(DRAM_SEG);
+        nixl_xfer_dlist_t write_xfer(local_mem_type_);
         nixlBasicDesc wd;
         wd.addr = reinterpret_cast<uintptr_t>(write_buf_);
         wd.len = transfer_size;
@@ -264,7 +280,7 @@ namespace libblkio {
         fillPattern(write_buf_, transfer_size, pattern2);
 
         req = nullptr;
-        nixl_xfer_dlist_t read_xfer(DRAM_SEG);
+        nixl_xfer_dlist_t read_xfer(local_mem_type_);
         nixlBasicDesc rdd;
         rdd.addr = reinterpret_cast<uintptr_t>(read_buf_);
         rdd.len = transfer_size;

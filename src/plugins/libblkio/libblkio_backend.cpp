@@ -38,6 +38,15 @@ nixlLibblkioBackendReqH::nixlLibblkioBackendReqH(const nixl_xfer_op_t &operation
       blkio_handles_(std::move(blkio_handles)),
       status_(NIXL_SUCCESS) {}
 
+nixlLibblkioBackendReqH::~nixlLibblkioBackendReqH() {
+    // Clean up any hugepage bounce buffers allocated for DRAM_SEG + vhost.
+    for (auto &[handle, region] : bounce_regions_) {
+        blkio_unmap_mem_region(handle, &region);
+        blkio_free_mem_region(handle, &region);
+    }
+    bounce_regions_.clear();
+}
+
 nixl_status_t
 nixlLibblkioBackendReqH::prepXfer() {
     if (blkio_handles_.empty()) {
@@ -113,7 +122,11 @@ nixlLibblkioBackendReqH::postXfer() {
         struct blkio_completion comp;
         int ret;
 
-        registerBlkioBuf(handle, (void *)(local_desc.addr), local_desc.len);
+        // HUGE_SEG and bounce buffers are already mapped with the device;
+        // only plain DRAM_SEG (io_uring) buffers need per-I/O mapping.
+        if (local_.getType() != HUGE_SEG && bounce_regions_.empty()) {
+            registerBlkioBuf(handle, (void *)(local_desc.addr), local_desc.len);
+        }
 
         if (operation_ == NIXL_READ) {
             blkioq_read(queue, remote_desc.addr, (void *)local_desc.addr, local_desc.len, &comp, 0);
@@ -167,6 +180,10 @@ nixlLibblkioEngine::nixlLibblkioEngine(const nixlBackendInitParams *init_params)
         const std::string &val = api_type_it->second;
         if (val == "IO_URING") {
             api_type_ = "io_uring";
+        } else if (val == "VHOST_USER") {
+            api_type_ = "virtio-blk-vhost-user";
+        } else if (val == "VHOST_VDPA") {
+            api_type_ = "virtio-blk-vhost-vdpa";
         } else {
             NIXL_WARN << absl::StrFormat(
                 "libblkio: unsupported api_type '%s', defaulting to io_uring", val);
@@ -182,6 +199,30 @@ nixlLibblkioEngine::nixlLibblkioEngine(const nixlBackendInitParams *init_params)
     auto direct_io_it = params.find("direct_io");
     if (direct_io_it != params.end()) {
         direct_io_ = (direct_io_it->second == "true" || direct_io_it->second == "1");
+    }
+
+    auto num_queues_it = params.find("num_queues");
+    if (num_queues_it != params.end()) {
+        try {
+            int val = std::stoi(num_queues_it->second);
+            if (val > 0) num_queues_ = val;
+        }
+        catch (const std::exception &) {
+            NIXL_WARN << absl::StrFormat("libblkio: invalid num_queues '%s', using default",
+                                         num_queues_it->second);
+        }
+    }
+
+    auto queue_size_it = params.find("queue_size");
+    if (queue_size_it != params.end()) {
+        try {
+            int val = std::stoi(queue_size_it->second);
+            if (val > 0) queue_size_ = val;
+        }
+        catch (const std::exception &) {
+            NIXL_WARN << absl::StrFormat("libblkio: invalid queue_size '%s', using default",
+                                         queue_size_it->second);
+        }
     }
 
     auto rawdev_it = params.find("device_list");
@@ -220,13 +261,27 @@ nixlLibblkioEngine::nixlLibblkioEngine(const nixlBackendInitParams *init_params)
     }
 
     NIXL_INFO << absl::StrFormat(
-        "libblkio: initialized with api_type=%s, direct_io=%d, io_polling=%d",
+        "libblkio: initialized with api_type=%s, direct_io=%d, io_polling=%d, "
+        "num_queues=%d, queue_size=%d",
         api_type_,
         direct_io_,
-        io_polling_);
+        io_polling_,
+        num_queues_,
+        queue_size_);
 }
 
 nixlLibblkioEngine::~nixlLibblkioEngine() {
+    // Clean up any remaining HUGE_SEG allocations before destroying devices
+    for (auto &[key, md] : registered_mem_) {
+        if (md && md->blkio_allocated) {
+            struct blkio *dev = getBlkioHandle(md->devId);
+            if (dev) {
+                blkio_free_mem_region(dev, &md->blkio_region);
+            }
+        }
+    }
+    registered_mem_.clear();
+
     for (auto &device : devices_) {
         if (device.handle) {
             blkio_destroy(&device.handle);
@@ -243,6 +298,16 @@ nixlLibblkioEngine::getBlkioHandle(uint64_t devId) const {
         }
     }
     return nullptr;
+}
+
+uint64_t
+nixlLibblkioEngine::getMemRegionAlignment(uint64_t devId) const {
+    for (const auto &dev : devices_) {
+        if (dev.devId == devId) {
+            return dev.mem_region_alignment;
+        }
+    }
+    return 1;
 }
 
 nixl_status_t
@@ -281,6 +346,21 @@ nixlLibblkioEngine::createBlkioDevice(const std::string &path, uint64_t devId) {
                 return NIXL_ERR_BACKEND;
             }
         }
+    } else if (isVhostBackend()) {
+        if (num_queues_ > 1) {
+            ret = blkio_set_int(dev.handle, "num-queues", num_queues_);
+            if (ret < 0) {
+                NIXL_WARN << absl::StrFormat(
+                    "libblkio: failed to set num-queues=%d: %s", num_queues_, strerror(-ret));
+            }
+        }
+        if (queue_size_ != 128) {
+            ret = blkio_set_int(dev.handle, "queue-size", queue_size_);
+            if (ret < 0) {
+                NIXL_WARN << absl::StrFormat(
+                    "libblkio: failed to set queue-size=%d: %s", queue_size_, strerror(-ret));
+            }
+        }
     } else {
         NIXL_ERROR << absl::StrFormat("libblkio: api_type '%s' is not supported", api_type_);
         blkio_destroy(&dev.handle);
@@ -316,10 +396,21 @@ nixlLibblkioEngine::createBlkioDevice(const std::string &path, uint64_t devId) {
     }
     dev.capacity = capacity;
 
+    uint64_t mra = 1;
+    ret = blkio_get_uint64(dev.handle, "mem-region-alignment", &mra);
+    if (ret < 0) {
+        NIXL_WARN << absl::StrFormat("libblkio: failed to get mem-region-alignment: %s",
+                                     strerror(-ret));
+        mra = 1;
+    }
+    dev.mem_region_alignment = mra;
+
     devices_.push_back(dev);
 
-    NIXL_INFO << absl::StrFormat("libblkio: device created successfully, capacity=%lu bytes",
-                                 capacity);
+    NIXL_INFO << absl::StrFormat(
+        "libblkio: device created successfully, capacity=%lu bytes, mem-region-alignment=%lu",
+        capacity,
+        mra);
 
     return NIXL_SUCCESS;
 }
@@ -330,7 +421,7 @@ nixlLibblkioEngine::registerMem(const nixlBlobDesc &mem,
                                 nixlBackendMD *&out) {
     out = nullptr;
 
-    if (nixl_mem != DRAM_SEG && nixl_mem != BLK_SEG) {
+    if (nixl_mem != DRAM_SEG && nixl_mem != BLK_SEG && nixl_mem != HUGE_SEG) {
         return NIXL_ERR_NOT_SUPPORTED;
     }
 
@@ -378,15 +469,95 @@ nixlLibblkioEngine::registerMem(const nixlBlobDesc &mem,
         if (status != NIXL_SUCCESS) {
             return status;
         }
+
+        out = new nixlLibblkioBackendMD(nixl_mem, mem.addr, mem.len, mem.devId);
+        return NIXL_SUCCESS;
     }
 
+    if (nixl_mem == HUGE_SEG) {
+        // HUGE_SEG requires a blkio device handle for blkio_alloc_mem_region.
+        struct blkio *dev = getBlkioHandle(mem.devId);
+        if (!dev) {
+            NIXL_ERROR << absl::StrFormat(
+                "libblkio: HUGE_SEG registration requires BLK_SEG device for devId=0x%lx "
+                "to be registered first",
+                mem.devId);
+            return NIXL_ERR_NOT_FOUND;
+        }
+
+        // Round up to mem-region-alignment for the device.
+        const uint64_t align = getMemRegionAlignment(mem.devId);
+        uint64_t alloc_len = mem.len;
+        if (align > 1) {
+            alloc_len = (alloc_len + align - 1) & ~(align - 1);
+        }
+
+        struct blkio_mem_region region;
+        int ret = blkio_alloc_mem_region(dev, &region, alloc_len);
+        if (ret != 0) {
+            NIXL_ERROR << absl::StrFormat("libblkio: blkio_alloc_mem_region failed: %s",
+                                          strerror(-ret));
+            return NIXL_ERR_BACKEND;
+        }
+
+        // Share the hugepage allocation with the vhost device so it can
+        // translate guest physical addresses during I/O.
+        ret = blkio_map_mem_region(dev, &region);
+        if (ret != 0) {
+            NIXL_ERROR << absl::StrFormat("libblkio: blkio_map_mem_region failed for HUGE_SEG: %s",
+                                          strerror(-ret));
+            blkio_free_mem_region(dev, &region);
+            return NIXL_ERR_BACKEND;
+        }
+
+        // Copy data from the user buffer to the hugepage allocation if present
+        if (mem.addr != 0) {
+            memcpy(region.addr, reinterpret_cast<void *>(mem.addr), mem.len);
+        }
+
+        auto *md = new nixlLibblkioBackendMD(nixl_mem, mem.addr, mem.len, mem.devId);
+        md->blkio_allocated = true;
+        md->blkio_region = region;
+
+        // Track the allocation so prepXfer can remap addresses
+        registered_mem_[std::make_pair(mem.devId, mem.addr)] = md;
+
+        NIXL_INFO << absl::StrFormat("libblkio: HUGE_SEG allocated %zu bytes at %p for devId=0x%lx",
+                                     mem.len,
+                                     region.addr,
+                                     mem.devId);
+
+        out = md;
+        return NIXL_SUCCESS;
+    }
+
+    // DRAM_SEG - no special handling needed
     out = new nixlLibblkioBackendMD(nixl_mem, mem.addr, mem.len, mem.devId);
     return NIXL_SUCCESS;
 }
 
 nixl_status_t
 nixlLibblkioEngine::deregisterMem(nixlBackendMD *meta) {
-    delete meta;
+    if (!meta) {
+        return NIXL_SUCCESS;
+    }
+
+    auto *md = static_cast<nixlLibblkioBackendMD *>(meta);
+
+    if (md->blkio_allocated && md->memType == HUGE_SEG) {
+        // Remove from registered_mem_ tracking
+        registered_mem_.erase(std::make_pair(md->devId, md->original_addr));
+
+        struct blkio *dev = getBlkioHandle(md->devId);
+        if (dev) {
+            blkio_unmap_mem_region(dev, &md->blkio_region);
+            blkio_free_mem_region(dev, &md->blkio_region);
+        } else {
+            NIXL_WARN << "libblkio: device gone before HUGE_SEG could be freed";
+        }
+    }
+
+    delete md;
     return NIXL_SUCCESS;
 }
 
@@ -407,14 +578,99 @@ nixlLibblkioEngine::prepXfer(const nixl_xfer_op_t &operation,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    if (local.getType() != DRAM_SEG) {
-        NIXL_ERROR << absl::StrFormat("libblkio: local must be DRAM_SEG, got %d", local.getType());
+    if (local.getType() != DRAM_SEG && local.getType() != HUGE_SEG) {
+        NIXL_ERROR << absl::StrFormat("libblkio: local must be DRAM_SEG or HUGE_SEG, got %d",
+                                      local.getType());
         return NIXL_ERR_INVALID_PARAM;
     }
 
     if (remote.getType() != BLK_SEG) {
         NIXL_ERROR << absl::StrFormat("libblkio: remote must be BLK_SEG, got %d", remote.getType());
         return NIXL_ERR_INVALID_PARAM;
+    }
+
+    // For HUGE_SEG, remap user-supplied addresses to the hugepage allocations
+    nixl_meta_dlist_t mapped_local = local;
+    std::vector<std::pair<struct blkio *, blkio_mem_region>> bounce_regions;
+
+    if (local.getType() == HUGE_SEG) {
+        mapped_local = nixl_meta_dlist_t(HUGE_SEG, 0);
+        for (int i = 0; i < local.descCount(); i++) {
+            const auto &desc = local[i];
+            auto key = std::make_pair(desc.devId, desc.addr);
+            auto it = registered_mem_.find(key);
+            if (it == registered_mem_.end()) {
+                NIXL_ERROR << absl::StrFormat(
+                    "libblkio: HUGE_SEG address 0x%lx not found for devId=0x%lx",
+                    desc.addr,
+                    desc.devId);
+                return NIXL_ERR_NOT_FOUND;
+            }
+            nixlMetaDesc mapped;
+            mapped.addr = reinterpret_cast<uintptr_t>(it->second->blkio_region.addr);
+            mapped.len = desc.len;
+            mapped.devId = desc.devId;
+            mapped_local.addDesc(mapped);
+        }
+    } else if (local.getType() == DRAM_SEG && isVhostBackend()) {
+        // Vhost backends cannot use arbitrary DRAM buffers for I/O.
+        // Allocate hugepage bounce buffers and remap addresses so the
+        // device can access the data through shared memory regions.
+        mapped_local = nixl_meta_dlist_t(DRAM_SEG, 0);
+        for (int i = 0; i < local.descCount(); i++) {
+            const auto &desc = local[i];
+            struct blkio *h = getBlkioHandle(remote[i].devId);
+            if (!h) {
+                // Clean up already-allocated bounce regions
+                for (auto &[bh, br] : bounce_regions) {
+                    blkio_unmap_mem_region(bh, &br);
+                    blkio_free_mem_region(bh, &br);
+                }
+                NIXL_ERROR << absl::StrFormat(
+                    "libblkio: no handle for devId=0x%lx for bounce alloc", remote[i].devId);
+                return NIXL_ERR_NOT_FOUND;
+            }
+
+            // Round up to the device's mem-region-alignment so that
+            // blkio_alloc_mem_region succeeds for vhost backends.
+            const uint64_t align = getMemRegionAlignment(remote[i].devId);
+            uint64_t alloc_len = desc.len;
+            if (align > 1) {
+                alloc_len = (alloc_len + align - 1) & ~(align - 1);
+            }
+
+            struct blkio_mem_region region;
+            int ret = blkio_alloc_mem_region(h, &region, alloc_len);
+            if (ret != 0) {
+                for (auto &[bh, br] : bounce_regions) {
+                    blkio_unmap_mem_region(bh, &br);
+                    blkio_free_mem_region(bh, &br);
+                }
+                NIXL_ERROR << absl::StrFormat("libblkio: bounce blkio_alloc_mem_region failed: %s",
+                                              strerror(-ret));
+                return NIXL_ERR_BACKEND;
+            }
+
+            ret = blkio_map_mem_region(h, &region);
+            if (ret != 0) {
+                blkio_free_mem_region(h, &region);
+                for (auto &[bh, br] : bounce_regions) {
+                    blkio_unmap_mem_region(bh, &br);
+                    blkio_free_mem_region(bh, &br);
+                }
+                NIXL_ERROR << absl::StrFormat("libblkio: bounce blkio_map_mem_region failed: %s",
+                                              strerror(-ret));
+                return NIXL_ERR_BACKEND;
+            }
+
+            bounce_regions.push_back({h, region});
+
+            nixlMetaDesc mapped;
+            mapped.addr = reinterpret_cast<uintptr_t>(region.addr);
+            mapped.len = desc.len;
+            mapped.devId = desc.devId;
+            mapped_local.addDesc(mapped);
+        }
     }
 
     std::vector<struct blkio *> handles;
@@ -429,8 +685,11 @@ nixlLibblkioEngine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     try {
-        auto req =
-            std::make_unique<nixlLibblkioBackendReqH>(operation, local, remote, std::move(handles));
+        auto req = std::make_unique<nixlLibblkioBackendReqH>(
+            operation, mapped_local, remote, std::move(handles));
+        if (!bounce_regions.empty()) {
+            req->setBounceRegions(std::move(bounce_regions));
+        }
         nixl_status_t status = req->prepXfer();
         if (status != NIXL_SUCCESS) {
             return status;
@@ -439,6 +698,11 @@ nixlLibblkioEngine::prepXfer(const nixl_xfer_op_t &operation,
         return NIXL_SUCCESS;
     }
     catch (const std::exception &e) {
+        // Clean up bounce regions on exception
+        for (auto &[bh, br] : bounce_regions) {
+            blkio_unmap_mem_region(bh, &br);
+            blkio_free_mem_region(bh, &br);
+        }
         NIXL_ERROR << absl::StrFormat("libblkio: exception in prepXfer: %s", e.what());
         return NIXL_ERR_BACKEND;
     }
@@ -455,7 +719,53 @@ nixlLibblkioEngine::postXfer(const nixl_xfer_op_t &operation,
         return NIXL_ERR_INVALID_PARAM;
     }
     auto *req = static_cast<nixlLibblkioBackendReqH *>(handle);
-    return req->postXfer();
+    const auto &bounce = req->bounceRegions();
+    bool using_bounce = !bounce.empty();
+
+    // Copy user data into hugepage buffers before I/O for WRITE operations.
+    if (operation == NIXL_WRITE) {
+        if (local.getType() == HUGE_SEG) {
+            for (int i = 0; i < local.descCount(); i++) {
+                auto key = std::make_pair(local[i].devId, local[i].addr);
+                auto it = registered_mem_.find(key);
+                if (it != registered_mem_.end() && it->second->blkio_allocated) {
+                    memcpy(it->second->blkio_region.addr,
+                           reinterpret_cast<const void *>(local[i].addr),
+                           local[i].len);
+                }
+            }
+        } else if (using_bounce) {
+            for (int i = 0; i < local.descCount(); i++) {
+                memcpy(bounce[i].second.addr,
+                       reinterpret_cast<const void *>(local[i].addr),
+                       local[i].len);
+            }
+        }
+    }
+
+    nixl_status_t status = req->postXfer();
+
+    // Copy data from hugepage buffers back to user buffers after READ.
+    if (status == NIXL_SUCCESS && operation == NIXL_READ) {
+        if (local.getType() == HUGE_SEG) {
+            for (int i = 0; i < local.descCount(); i++) {
+                auto key = std::make_pair(local[i].devId, local[i].addr);
+                auto it = registered_mem_.find(key);
+                if (it != registered_mem_.end() && it->second->blkio_allocated) {
+                    memcpy(reinterpret_cast<void *>(local[i].addr),
+                           it->second->blkio_region.addr,
+                           local[i].len);
+                }
+            }
+        } else if (using_bounce) {
+            for (int i = 0; i < local.descCount(); i++) {
+                memcpy(
+                    reinterpret_cast<void *>(local[i].addr), bounce[i].second.addr, local[i].len);
+            }
+        }
+    }
+
+    return status;
 }
 
 nixl_status_t

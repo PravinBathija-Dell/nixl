@@ -33,11 +33,11 @@ sudo dnf install libblkio-devel
 
 ## Supported API Types
 
-The libblkio plugin currently supports:
+The libblkio plugin supports:
 
-- **io_uring**: High-performance asynchronous I/O using Linux io_uring (default and recommended)
-- **virtio-blk-vhost-user**: Virtio block device over vhost-user protocol (defines kept for future support)
-- **virtio-blk-vhost-vdpa**: Virtio block device over vhost-vdpa protocol (defines kept for future support)
+- **io_uring**: High-performance asynchronous I/O using Linux io_uring (default and recommended for local block devices)
+- **virtio-blk-vhost-user**: Virtio block device over vhost-user protocol (for SPDK/QEMU vhost-user targets)
+- **virtio-blk-vhost-vdpa**: Virtio block device over vhost-vdpa protocol (for hardware-accelerated vDPA devices)
 
 ## Configuration Parameters
 
@@ -47,8 +47,8 @@ The libblkio plugin accepts the following backend parameters:
 
 - `api_type`: API type to use
   - `"IO_URING"`: Use io_uring backend (default)
-  - `"VHOST_USER"`: Use virtio-blk-vhost-user (future support)
-  - `"VHOST_VDPA"`: Use virtio-blk-vhost-vdpa (future support)
+  - `"VHOST_USER"`: Use virtio-blk-vhost-user backend
+  - `"VHOST_VDPA"`: Use virtio-blk-vhost-vdpa backend
 
 ### Device Resolution
 
@@ -66,12 +66,12 @@ The plugin supports two device resolution modes:
 - Suitable for simple single-device deployments
 
 ### Optional Parameters
-- `direct_io`: Enable direct I/O (default: `0`/false)
+- `direct_io`: Enable direct I/O (default: `0`/false, io_uring only)
   - `"1"` or `"true"`: Enable direct I/O
   - `"0"` or `"false"`: Disable direct I/O
 - `io_polling`: Enable I/O polling (default: `false`)
-- `num_queues`: Number of I/O queues (default: 1, vhost-specific)
-- `queue_size`: Queue size (default: 128, vhost-specific)
+- `num_queues`: Number of I/O queues (default: 1, used by vhost backends)
+- `queue_size`: Queue size (default: 128, used by vhost backends)
 
 ## Usage Guide
 
@@ -343,14 +343,40 @@ To view verbose test output:
 meson test -C build -v
 ```
 
+## Supported Memory Types
+
+- **DRAM_SEG**: Standard host memory buffers. Used with io_uring.
+- **BLK_SEG**: Block device offset descriptors. Required for all API types to specify the target device.
+- **HUGE_SEG**: Hugepage-backed memory allocated by libblkio via `blkio_alloc_mem_region`. Required for vhost backends (VHOST_USER/VHOST_VDPA) which need DMA-capable shared memory.
+
+### HUGE_SEG Usage
+
+For vhost backends, host buffers must be in memory allocated by libblkio. Register a BLK_SEG descriptor first to create the device, then register HUGE_SEG with the same `devId`:
+
+```cpp
+// 1. Register the block device (creates the vhost connection)
+nixlBlobDesc blk_desc;
+blk_desc.addr = 0;
+blk_desc.len = 0;
+blk_desc.devId = 1;
+blk_desc.metaInfo = "/var/run/vhost-user.sock";
+status = agent.registerMem(blk_desc, BLK_SEG, ...);
+
+// 2. Allocate hugepage memory from the device
+nixlBlobDesc huge_desc;
+huge_desc.addr = 0;       // Backend allocates the memory
+huge_desc.len = 16 << 20; // 16 MB
+huge_desc.devId = 1;       // Same devId as the BLK_SEG
+status = agent.registerMem(huge_desc, HUGE_SEG, ...);
+```
+
 ## Current Limitations
 
-1. Only io_uring API type is actively supported. VHOST_USER and VHOST_VDPA types are defined for future support but will result in errors if used.
-2. The plugin requires block device paths in the device_list format.
-3. Direct I/O is disabled by default and must be explicitly enabled via `--storage_enable_direct` or the `direct_io` parameter.
+1. The plugin requires block device paths (or vhost socket paths) in the device_list format.
+2. Direct I/O is only supported with the io_uring API type.
+3. HUGE_SEG registration requires the corresponding BLK_SEG device to be registered first.
 
 ## Future Enhancements
 
-- Full support for virtio-blk-vhost-user and virtio-blk-vhost-vdpa API types
 - Additional device types beyond block devices
 - Enhanced error handling and logging

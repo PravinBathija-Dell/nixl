@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <cstring>
 #include "backend/backend_engine.h"
 
 /** Per-registration metadata stored by the libblkio backend for each memory descriptor. */
@@ -33,12 +34,23 @@ public:
     size_t len;
     uint64_t devId;
 
+    /** Original address before hugepage allocation (HUGE_SEG only). */
+    uint64_t original_addr;
+    /** libblkio memory region for hugepage allocations. */
+    struct blkio_mem_region blkio_region;
+    /** True when blkio_region was allocated via blkio_alloc_mem_region. */
+    bool blkio_allocated;
+
     nixlLibblkioBackendMD(nixl_mem_t type, uint64_t addr, size_t len, uint64_t devId)
         : nixlBackendMD(true),
           memType(type),
           addr(addr),
           len(len),
-          devId(devId) {}
+          devId(devId),
+          original_addr(addr),
+          blkio_allocated(false) {
+        memset(&blkio_region, 0, sizeof(blkio_region));
+    }
 
     ~nixlLibblkioBackendMD() override = default;
 };
@@ -50,7 +62,7 @@ public:
                             const nixl_meta_dlist_t &local,
                             const nixl_meta_dlist_t &remote,
                             std::vector<struct blkio *> blkio_handles);
-    ~nixlLibblkioBackendReqH() override = default;
+    ~nixlLibblkioBackendReqH() override;
 
     /** Validate descriptor counts and blkio handle availability. */
     nixl_status_t
@@ -79,13 +91,30 @@ public:
     void
     unregisterBlkioBufs();
 
+    /**
+     * Hugepage bounce buffers allocated for DRAM_SEG transfers over vhost.
+     * Each entry pairs a blkio handle with the bounce region.
+     * Indexed by descriptor position.
+     */
+    const std::vector<std::pair<struct blkio *, blkio_mem_region>> &
+    bounceRegions() const {
+        return bounce_regions_;
+    }
+
+    /** Set the bounce buffer regions (called by engine prepXfer). */
+    void
+    setBounceRegions(std::vector<std::pair<struct blkio *, blkio_mem_region>> regions) {
+        bounce_regions_ = std::move(regions);
+    }
+
 private:
-    const nixl_xfer_op_t &operation_;
-    const nixl_meta_dlist_t &local_;
-    const nixl_meta_dlist_t &remote_;
+    nixl_xfer_op_t operation_;
+    nixl_meta_dlist_t local_;
+    nixl_meta_dlist_t remote_;
     std::vector<struct blkio *> blkio_handles_;
     nixl_status_t status_;
     std::vector<std::pair<struct blkio *, blkio_mem_region>> registered_regions_;
+    std::vector<std::pair<struct blkio *, blkio_mem_region>> bounce_regions_;
 };
 
 /** NIXL backend engine for block device I/O via the libblkio library. */
@@ -117,7 +146,7 @@ public:
 
     nixl_mem_list_t
     getSupportedMems() const override {
-        return {BLK_SEG, DRAM_SEG};
+        return {BLK_SEG, DRAM_SEG, HUGE_SEG};
     }
 
     nixl_status_t
@@ -142,13 +171,15 @@ public:
     }
 
     /**
-     * Register a DRAM or BLK_SEG memory region with the backend.
+     * Register a DRAM, BLK_SEG, or HUGE_SEG memory region with the backend.
      *
      * For BLK_SEG, creates and connects a blkio device instance using the
      * next entry from the device_list parameter.
+     * For HUGE_SEG, allocates hugepage memory via blkio_alloc_mem_region
+     * for use with vhost backends.
      *
      * @param mem       Descriptor of the memory region to register.
-     * @param nixl_mem  Memory segment type (DRAM_SEG or BLK_SEG).
+     * @param nixl_mem  Memory segment type (DRAM_SEG, BLK_SEG, or HUGE_SEG).
      * @param out       Output: allocated metadata handle on success.
      * @return NIXL_SUCCESS on success, error code on failure.
      */
@@ -167,10 +198,12 @@ public:
     /**
      * Validate and prepare a transfer request.
      *
-     * Local descriptors must be DRAM_SEG; remote descriptors must be BLK_SEG.
+     * Local descriptors must be DRAM_SEG or HUGE_SEG; remote descriptors
+     * must be BLK_SEG.  For HUGE_SEG locals, addresses are remapped to
+     * the corresponding hugepage allocations before I/O.
      *
      * @param operation    NIXL_READ or NIXL_WRITE.
-     * @param local        Local (DRAM) descriptor list.
+     * @param local        Local (DRAM/HUGE) descriptor list.
      * @param remote       Remote (BLK) descriptor list.
      * @param remote_agent Remote agent name (must be local agent or empty).
      * @param handle       Output: allocated request handle on success.
@@ -229,6 +262,7 @@ private:
         std::string path;
         uint64_t capacity;
         uint64_t devId;
+        uint64_t mem_region_alignment;
     };
 
     std::vector<std::string> rawdevs_;
@@ -236,9 +270,22 @@ private:
     std::vector<BlkioDevice> devices_;
     size_t next_blk_reg_idx_;
 
+    /** Track HUGE_SEG allocations for address remapping in prepXfer. */
+    std::map<std::pair<uint64_t, uint64_t>, nixlLibblkioBackendMD *> registered_mem_;
+
+    /** Return true when the configured driver is a vhost backend. */
+    bool
+    isVhostBackend() const {
+        return api_type_ == "virtio-blk-vhost-user" || api_type_ == "virtio-blk-vhost-vdpa";
+    }
+
     /** Look up the blkio handle associated with @p devId, or nullptr if not found. */
     struct blkio *
     getBlkioHandle(uint64_t devId) const;
+
+    /** Look up the mem-region-alignment for @p devId, or 1 if not found. */
+    uint64_t
+    getMemRegionAlignment(uint64_t devId) const;
 
     /**
      * Create, connect, and start a blkio instance for the given block device.

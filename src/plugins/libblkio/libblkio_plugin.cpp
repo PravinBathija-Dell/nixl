@@ -29,6 +29,9 @@ get_libblkio_backend_options() {
     params["api_type"] = "IO_URING";
     params["device_list"] = "";
     params["direct_io"] = "0";
+    params["io_polling"] = "0";
+    params["num_queues"] = "1";
+    params["queue_size"] = "128";
     return params;
 }
 
@@ -41,7 +44,7 @@ createStaticLIBBLKIOPlugin() {
                                   "LIBBLKIO",
                                   "0.1.0",
                                   get_libblkio_backend_options(),
-                                  {DRAM_SEG, BLK_SEG});
+                                  {DRAM_SEG, BLK_SEG, HUGE_SEG});
 }
 #else
 extern "C" NIXL_PLUGIN_EXPORT nixlBackendPlugin *
@@ -50,7 +53,7 @@ nixl_plugin_init() {
                                   "LIBBLKIO",
                                   "0.1.0",
                                   get_libblkio_backend_options(),
-                                  {DRAM_SEG, BLK_SEG});
+                                  {DRAM_SEG, BLK_SEG, HUGE_SEG});
 }
 
 extern "C" NIXL_PLUGIN_EXPORT void
